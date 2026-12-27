@@ -1,0 +1,13 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+outputs/
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Earlier versions, kept on this computer only
+archive/

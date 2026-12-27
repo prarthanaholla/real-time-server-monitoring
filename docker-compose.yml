@@ -1,0 +1,107 @@
+# The whole pipeline on one machine. Use run_all.ps1 or run_all.sh to start it cleanly.
+name: monitoring-pipeline
+
+x-app: &app
+  image: monitoring-pipeline-app
+  environment:
+    KAFKA_BROKER: kafka:9092
+    CHECKPOINT_DIR: /checkpoints/stream
+    PGHOST: postgres
+    PGDATABASE: monitoring
+    PGUSER: monitoring
+    PGPASSWORD: monitoring  # local demo only; the database is not reachable from outside
+  volumes:
+    - ./config:/app/config:ro
+    - ./data:/app/data:ro
+    - checkpoints:/checkpoints
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+      interval: 10s
+      timeout: 15s
+      retries: 20
+
+  create-topics:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka: {condition: service_healthy}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        for topic in topic-cpu topic-mem topic-net topic-disk; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+            --create --if-not-exists --topic $$topic --partitions 2 --replication-factor 1
+        done
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: monitoring
+      POSTGRES_USER: monitoring
+      POSTGRES_PASSWORD: monitoring
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: pg_isready -h localhost -U monitoring
+      interval: 3s
+      retries: 20
+
+  stream-processor:
+    <<: *app
+    build: .  # the producer reuses this image
+    depends_on:
+      create-topics: {condition: service_completed_successfully}
+      postgres: {condition: service_healthy}
+    restart: on-failure
+    command: spark-submit --master local[2] --driver-memory 1g /app/src/monitoring_pipeline/stream_processor.py
+
+  producer:
+    <<: *app
+    depends_on:
+      stream-processor: {condition: service_started}
+      grafana: {condition: service_healthy}  # so the replay can be watched from the start
+    command: python -m monitoring_pipeline.producer --speed ${REPLAY_SPEED:-30}
+
+  grafana:
+    image: grafana/grafana-oss:11.6.0
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"  # view-only, no login needed
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/dashboards/server-monitoring.json
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"  # reachable from this machine only
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/dashboards:ro
+    healthcheck:
+      test: wget -qO /dev/null http://localhost:3000/api/health
+      interval: 3s
+      retries: 40
+
+volumes:
+  kafka-data:
+  postgres-data:
+  checkpoints:
